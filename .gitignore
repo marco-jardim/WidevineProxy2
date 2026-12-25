@@ -8,3 +8,6 @@ artifacts/
 
 # WVD device files contain private keys
 devices/
+
+# Agent instructions (local only)
+AGENTS.md
