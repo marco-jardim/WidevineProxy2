@@ -1,8 +1,14 @@
 import { Util } from "./util.js";
 
+const MANIFEST_BLACKLIST = /\b(preroll|pre-roll|bumper|trailer|promo|ad[s]?[-_]?break|interstitial|ssai)\b/i;
+
 function checkForManifest(body, url) {
     if (!body)
         return;
+    if (url && MANIFEST_BLACKLIST.test(url)) {
+        console.debug("[WVP2] Skipping non-content manifest:", url);
+        return;
+    }
     const manifest_type = Util.getManifestType(body);
     if (manifest_type) {
         Util.emit("MANIFEST_URL", {

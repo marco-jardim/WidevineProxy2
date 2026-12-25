@@ -12,27 +12,38 @@ const sessionMediaKeysMap = new Map();
 const sessionServerCertMap = new Map();
 
 function getWidevineChallengeLocal(licenseRequest, serverCert) {
-    const session = new Session({
-        deviceType: settings.device.deviceType,
-        privateKey: `-----BEGIN RSA PRIVATE KEY-----${settings.device.privateKey}-----END RSA PRIVATE KEY-----`,
-        identifierBlob: Util.b64.decode(settings.device.clientId)
-    });
+    console.log("[WVP2-DEBUG]", frameId, "getWidevineChallengeLocal: entry, serverCert present:", !!serverCert,
+        "challenge bytes:", licenseRequest?.byteLength);
 
-    if (serverCert) {
-        session.setServiceCertificate(serverCert);
+    try {
+        const session = new Session({
+            deviceType: settings.device.deviceType,
+            privateKey: `-----BEGIN RSA PRIVATE KEY-----${settings.device.privateKey}-----END RSA PRIVATE KEY-----`,
+            identifierBlob: Util.b64.decode(settings.device.clientId)
+        });
+
+        if (serverCert) {
+            session.setServiceCertificate(serverCert);
+        }
+
+        const result = session.getLicenseChallenge(
+            new Uint8Array(licenseRequest),
+            settings.server_cert
+        );
+
+        if (!result) {
+            console.warn("[WVP2-DEBUG]", frameId, "getWidevineChallengeLocal: no result, returning original challenge");
+            return licenseRequest;
+        }
+
+        cdmSessions.set(result.requestId, session);
+        console.log("[WVP2-DEBUG]", frameId, "cdmSessions.set (local), requestId:", result.requestId,
+            "map size:", cdmSessions.size);
+        return result.licenseRequest;
+    } catch (e) {
+        console.error("[WVP2-DEBUG]", frameId, "getWidevineChallengeLocal failed:", e, e?.stack);
+        throw e;
     }
-
-    const result = session.getLicenseChallenge(
-        new Uint8Array(licenseRequest),
-        settings.server_cert
-    );
-
-    if (!result) {
-        return licenseRequest;
-    }
-
-    cdmSessions.set(result.requestId, session);
-    return result.licenseRequest;
 }
 
 function parseServerCert(cert) {
@@ -47,60 +58,80 @@ function parseServerCert(cert) {
 }
 
 async function parseWidevineChallenge(license, mediaKeySession) {
-    const licenseBytes = new Uint8Array(license);
-
-    let signedMessage;
-
     try {
-        signedMessage = SignedMessage.decode(licenseBytes);
-    } catch (e) {
-        return;
-    }
+        const licenseBytes = new Uint8Array(license);
 
-    if (signedMessage.type === SignedMessage.MessageType.LICENSE) {
-        Util.emit("EME_LICENSE", {
-            success: true,
-            args: Util.safeStringify([license])
-        });
+        let signedMessage;
 
-        const licenseObj = License.decode(signedMessage.msg);
-        const requestId = Util.b64.encode(licenseObj.id.requestId);
-
-        if (!cdmSessions.has(requestId))
+        try {
+            signedMessage = SignedMessage.decode(licenseBytes);
+        } catch (e) {
+            console.warn("[WVP2-DEBUG]", frameId, "parseWidevineChallenge: SignedMessage.decode failed, bytes:",
+                licenseBytes.length, e, e?.stack);
             return;
-
-        const session = cdmSessions.get(requestId);
-
-        let keys;
-        let psshData;
-
-        if (session.remote) {
-            keys = await Util.emit("REMOTE_PARSE", {
-                sessionId: session.sessionId,
-                license: Util.b64.encode(licenseBytes)
-            });
-            psshData = session.psshData;
-        } else {
-            keys = session.parseLicense(licenseBytes);
-            psshData = Util.b64.encode(session.getPsshData());
         }
 
-        console.log("[WVP2]", frameId, "Widevine Keys", keys);
+        console.log("[WVP2-DEBUG]", frameId, "parseWidevineChallenge: entry, SignedMessage type:", signedMessage.type,
+            "bytes:", licenseBytes.length);
 
-        Util.emit("KEYS", {
-            keys: keys,
-            pssh_data: psshData,
-            timestamp: new Date().getTime(),
-            type: "WIDEVINE",
-            url: window.location.href,
-            title: document.title
-        });
+        if (signedMessage.type === SignedMessage.MessageType.LICENSE) {
+            Util.emit("EME_LICENSE", {
+                success: true,
+                args: Util.safeStringify([license])
+            });
 
-        cdmSessions.delete(requestId);
-    } else if (signedMessage.type === SignedMessage.MessageType.SERVICE_CERTIFICATE) {
-        const serverCert = new Uint8Array(signedMessage.msg);
-        console.log("[WVP2]", frameId, "Server Cert (message):", parseServerCert(serverCert));
-        sessionServerCertMap.set(mediaKeySession, serverCert);
+            const licenseObj = License.decode(signedMessage.msg);
+            const requestId = Util.b64.encode(licenseObj.id.requestId);
+
+            console.log("[WVP2-DEBUG]", frameId, "incoming requestId:", requestId,
+                "found in cdmSessions:", cdmSessions.has(requestId),
+                "cdmSessions keys:", JSON.stringify([...cdmSessions.keys()]));
+
+            if (!cdmSessions.has(requestId)) {
+                console.warn("[WVP2-DEBUG]", frameId, "no cdmSession for requestId, keys cannot be extracted");
+                return;
+            }
+
+            const session = cdmSessions.get(requestId);
+
+            let keys;
+            let psshData;
+
+            console.log("[WVP2-DEBUG]", frameId, "before parseLicense, remote:", !!session.remote);
+
+            if (session.remote) {
+                keys = await Util.emit("REMOTE_PARSE", {
+                    sessionId: session.sessionId,
+                    license: Util.b64.encode(licenseBytes)
+                });
+                psshData = session.psshData;
+            } else {
+                keys = session.parseLicense(licenseBytes);
+                psshData = Util.b64.encode(session.getPsshData());
+            }
+
+            console.log("[WVP2-DEBUG]", frameId, "after parseLicense, key count:", keys?.length);
+
+            console.log("[WVP2]", frameId, "Widevine Keys", keys);
+
+            Util.emit("KEYS", {
+                keys: keys,
+                pssh_data: psshData,
+                timestamp: new Date().getTime(),
+                type: "WIDEVINE",
+                url: window.location.href,
+                title: document.title
+            });
+
+            cdmSessions.delete(requestId);
+        } else if (signedMessage.type === SignedMessage.MessageType.SERVICE_CERTIFICATE) {
+            const serverCert = new Uint8Array(signedMessage.msg);
+            console.log("[WVP2]", frameId, "Server Cert (message):", parseServerCert(serverCert));
+            sessionServerCertMap.set(mediaKeySession, serverCert);
+        }
+    } catch (e) {
+        console.error("[WVP2-DEBUG]", frameId, "parseWidevineChallenge error:", e, e?.stack);
+        throw e;
     }
 }
 
@@ -151,6 +182,8 @@ async function getLicenseChallengeRemote(licenseRequest, serverCert) {
         sessionId: sessionId,
         psshData: Util.b64.encode(psshData)
     });
+    console.log("[WVP2-DEBUG]", frameId, "cdmSessions.set (remote), requestId:", requestId,
+        "map size:", cdmSessions.size);
 
     return challenge;
 }
@@ -190,6 +223,20 @@ function parseClearKeyResponse(license) {
         url: window.location.href,
         title: document.title
     });
+}
+
+if (typeof navigator !== "undefined" && navigator.requestMediaKeySystemAccess) {
+    const originalRequestMKSA = navigator.requestMediaKeySystemAccess.bind(navigator);
+    navigator.requestMediaKeySystemAccess = async function(keySystem, supportedConfigurations) {
+        if (settings?.block_playready && keySystem.toLowerCase().startsWith("com.microsoft.playready")) {
+            console.log("[WVP2-DEBUG] Blocked PlayReady keySystem:", keySystem);
+            throw new DOMException(
+                `Requested key system "${keySystem}" is not supported.`,
+                "NotSupportedError"
+            );
+        }
+        return originalRequestMKSA(keySystem, supportedConfigurations);
+    };
 }
 
 if (typeof MediaKeySystemAccess !== "undefined") {
@@ -267,9 +314,21 @@ if (typeof MediaKeySession !== "undefined") {
             });
 
             const serverCert = getServerCert(type === "object" ? _thisTarget : _this);
-            const newChallenge = await resignChallenge(e.message, serverCert);
+            console.log("[WVP2-DEBUG]", frameId, "interceptChallenge: serverCert present:", !!serverCert,
+                "device_type:", settings?.device_type, "original challenge bytes:", e.message.byteLength);
+            console.log("[WVP2-DEBUG]", frameId, "before resignChallenge");
+            let newChallenge;
+            try {
+                newChallenge = await resignChallenge(e.message, serverCert);
+            } catch (err) {
+                console.error("[WVP2-DEBUG]", frameId, "resignChallenge failed:", err, err?.stack);
+                throw err;
+            }
+            console.log("[WVP2-DEBUG]", frameId, "after resignChallenge, new challenge size:",
+                newChallenge?.byteLength);
 
             if (!newChallenge) {
+                console.warn("[WVP2-DEBUG]", frameId, "no new challenge, original left untouched");
                 return;
             }
 
@@ -334,7 +393,8 @@ if (typeof MediaKeySession !== "undefined") {
         try {
             parseClearKeyResponse(_args[0]);
         } catch (e) {
-            parseWidevineChallenge(_args[0], _this);
+            parseWidevineChallenge(_args[0], _this)
+                .catch(e => console.error("[WVP2-DEBUG] parseWidevineChallenge failed:", e));
         }
 
         try {

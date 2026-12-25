@@ -24,7 +24,7 @@ relayToBackground("REMOTE_GET_CHALLENGE");
 relayToBackground("REMOTE_PARSE");
 
 onMessage("SETTINGS", async _ => {
-    const settings = await chrome.storage.sync.get(["selected", "selected_remote_cdm", "server_cert", "proxy_mode", "device_type"]);
+    const settings = await chrome.storage.sync.get(["selected", "selected_remote_cdm", "server_cert", "proxy_mode", "device_type", "block_playready"]);
 
     if (!settings)
         return;
@@ -45,7 +45,8 @@ onMessage("SETTINGS", async _ => {
         device: device,
         device_type: deviceType,
         server_cert: settings.server_cert ?? false,
-        proxy_mode: settings.proxy_mode ?? "event"
+        proxy_mode: settings.proxy_mode ?? "event",
+        block_playready: settings.block_playready ?? false
     }
 });
 

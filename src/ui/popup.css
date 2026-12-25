@@ -375,6 +375,8 @@ button.danger:hover {
     border-color: var(--err);
 }
 
+#downloadBtn { width: 100%; margin-top: 6px; }
+
 /* ---------- Multifunction dropdown ---------- */
 .dd-native { display: none !important; }
 
@@ -566,6 +568,32 @@ select:focus, .text-box:focus {
     white-space: nowrap;
     user-select: text;
     -webkit-user-select: text;
+}
+
+.key-provider {
+    flex-shrink: 0;
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 1px 5px;
+    color: #fff;
+    background: #555;
+    border-radius: 2px;
+    margin-right: 4px;
+    text-transform: uppercase;
+}
+
+.key-episode {
+    flex-shrink: 0;
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 1px 5px;
+    color: #fff;
+    background: #b07d2b;
+    border-radius: 2px;
+    margin-right: 4px;
+    font-family: monospace;
 }
 
 .key-type {

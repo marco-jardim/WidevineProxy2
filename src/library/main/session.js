@@ -35,8 +35,10 @@ export class Session {
     setServiceCertificate(serviceCertificate) {
         const signedServiceCertificate = SignedDrmCertificate.decode(serviceCertificate)
         if (!this._verifyServiceCertificate(signedServiceCertificate)) {
+            console.error("[WVP2-DEBUG] setServiceCertificate: verification FAILED")
             throw new Error("Service certificate is not signed by the Widevine root certificate")
         }
+        console.log("[WVP2-DEBUG] setServiceCertificate: verification succeeded")
         this._serviceCertificate = signedServiceCertificate
     }
 
@@ -55,6 +57,7 @@ export class Session {
         try {
             signedMessage = SignedMessage.decode(messageBytes);
         } catch (e) {
+            console.warn("[WVP2-DEBUG] getLicenseChallenge: SignedMessage.decode failed:", e, e?.stack);
             return null;
         }
 
@@ -87,6 +90,11 @@ export class Session {
             ? this.generateAndroidIdentifier()
             : this.generateGenericIdentifier();
 
+        const originalRequestId = licenseRequest.contentId?.widevinePsshData?.requestId;
+        console.log("[WVP2-DEBUG] getLicenseChallenge: deviceType:", this._deviceType,
+            "original requestId:", originalRequestId ? Util.b64.encode(originalRequestId) : originalRequestId,
+            "new requestId:", Util.b64.encode(requestId));
+
         licenseRequest.contentId.widevinePsshData.requestId = requestId;
         licenseRequest.protocolVersion = ProtocolVersion.VERSION_2_1;
 
@@ -112,30 +120,51 @@ export class Session {
     }
 
     parseLicense(licenseBytes) {
-        const signedMessage = SignedMessage.decode(licenseBytes);
+        console.log("[WVP2-DEBUG] parseLicense: entry, bytes:", licenseBytes?.length);
+
+        let signedMessage;
+        try {
+            signedMessage = SignedMessage.decode(licenseBytes);
+        } catch (e) {
+            console.error("[WVP2-DEBUG] parseLicense: SignedMessage.decode failed:", e, e?.stack);
+            throw e;
+        }
 
         if (!this._licenseRequest) {
+            console.error("[WVP2-DEBUG] parseLicense: no stored license request");
             throw new Error("please request a license first")
         }
 
         if (!signedMessage.sessionKey) {
+            console.error("[WVP2-DEBUG] parseLicense: license has no session key");
             throw new Error("the license does not contain a session key")
         }
         if (!signedMessage.msg) {
+            console.error("[WVP2-DEBUG] parseLicense: license has no message");
             throw new Error("the license does not contain a message")
         }
         if (!signedMessage.signature) {
+            console.error("[WVP2-DEBUG] parseLicense: license has no signature");
             throw new Error("the license does not contain a signature")
         }
 
-        const sessionKey = this._devicePrivateKey.decrypt(
-            Util.utf8.decode(signedMessage.sessionKey),
-            "RSA-OAEP",
-            {
-                md: forge.md.sha1.create()
-            }
-        )
+        let sessionKey;
+        try {
+            sessionKey = this._devicePrivateKey.decrypt(
+                Util.utf8.decode(signedMessage.sessionKey),
+                "RSA-OAEP",
+                {
+                    md: forge.md.sha1.create()
+                }
+            )
+        } catch (e) {
+            console.error("[WVP2-DEBUG] parseLicense: session key RSA-OAEP decrypt failed:", e, e?.stack);
+            throw e;
+        }
+        console.log("[WVP2-DEBUG] parseLicense: session key decrypted, length:", sessionKey.length);
 
+        let encKey, serverKey;
+        try {
         const cmac = new AES_CMAC(Util.utf8.encode(sessionKey))
         const encKeyBase = new Uint8Array([
             ...Util.utf8.encode("ENCRYPTION"),
@@ -150,7 +179,7 @@ export class Session {
             ...new Uint8Array([0x00, 0x00, 0x02, 0x00])
         ])
 
-        const encKey = cmac.calculate(
+        encKey = cmac.calculate(
             new Uint8Array([
                 ...new Uint8Array([0x01]),
                 ...encKeyBase
@@ -165,44 +194,74 @@ export class Session {
             ...new Uint8Array([0x02]),
             ...authKeyBase
         ]))
-        const serverKey = new Uint8Array([
+        serverKey = new Uint8Array([
             ...new Uint8Array(server_key_1),
             ...new Uint8Array(server_key_2)
         ])
-
-        const hmac = forge.hmac.create()
-        hmac.start(forge.md.sha256.create(), Util.utf8.decode(serverKey), "raw")
-        if (signedMessage.oemcryptoCoreMessage) {
-            hmac.update(Util.utf8.decode(signedMessage.oemcryptoCoreMessage))
+        } catch (e) {
+            console.error("[WVP2-DEBUG] parseLicense: CMAC key derivation failed:", e, e?.stack);
+            throw e;
         }
-        hmac.update(Util.utf8.decode(signedMessage.msg))
-        const calculatedSignature = Util.utf8.encode(hmac.digest().data)
+
+        let calculatedSignature;
+        try {
+            const hmac = forge.hmac.create()
+            hmac.start(forge.md.sha256.create(), Util.utf8.decode(serverKey), "raw")
+            if (signedMessage.oemcryptoCoreMessage) {
+                hmac.update(Util.utf8.decode(signedMessage.oemcryptoCoreMessage))
+            }
+            hmac.update(Util.utf8.decode(signedMessage.msg))
+            calculatedSignature = Util.utf8.encode(hmac.digest().data)
+        } catch (e) {
+            console.error("[WVP2-DEBUG] parseLicense: HMAC computation failed:", e, e?.stack);
+            throw e;
+        }
 
         if (!Util.sequenceEquals(calculatedSignature, signedMessage.signature)) {
+            console.error("[WVP2-DEBUG] parseLicense: HMAC verify failed, oemcryptoCoreMessage length:",
+                signedMessage.oemcryptoCoreMessage?.length);
             throw new Error("signatures do not match")
         }
+        console.log("[WVP2-DEBUG] parseLicense: HMAC verified");
 
-        const license = License.decode(signedMessage.msg)
+        let license;
+        try {
+            license = License.decode(signedMessage.msg)
+        } catch (e) {
+            console.error("[WVP2-DEBUG] parseLicense: License.decode failed:", e, e?.stack);
+            throw e;
+        }
+        console.log("[WVP2-DEBUG] parseLicense: key containers:", license.key.length,
+            "types:", JSON.stringify(license.key.map(k => k.type)));
 
         const keyContainers = license.key.map(keyContainer => {
             if (keyContainer.type && keyContainer.type === 2 && keyContainer.key && keyContainer.iv) {
-                const keyBuffer = forge.util.createBuffer(encKey, 'raw');
-                const decipher = forge.cipher.createDecipher("AES-CBC", keyBuffer)
+                try {
+                    const keyBuffer = forge.util.createBuffer(encKey, 'raw');
+                    const decipher = forge.cipher.createDecipher("AES-CBC", keyBuffer)
 
-                decipher.start({
-                    iv: Util.utf8.decode(keyContainer.iv)
-                })
-                decipher.update(forge.util.createBuffer(keyContainer.key))
-                decipher.finish()
+                    decipher.start({
+                        iv: Util.utf8.decode(keyContainer.iv)
+                    })
+                    decipher.update(forge.util.createBuffer(keyContainer.key))
+                    if (!decipher.finish()) {
+                        console.warn("[WVP2-DEBUG] parseLicense: content key decrypt reported bad padding");
+                    }
 
-                return {
-                    kid: keyContainer.id.length !== 0 ? forge.util.bytesToHex(keyContainer.id) : "00000000000000000000000000000000",
-                    k: forge.util.bytesToHex(Util.utf8.encode(decipher.output.data))
+                    return {
+                        kid: keyContainer.id.length !== 0 ? forge.util.bytesToHex(keyContainer.id) : "00000000000000000000000000000000",
+                        k: forge.util.bytesToHex(Util.utf8.encode(decipher.output.data))
+                    }
+                } catch (e) {
+                    console.error("[WVP2-DEBUG] parseLicense: content key decryption failed:", e, e?.stack);
+                    throw e;
                 }
             }
         })
         const valid_containers = keyContainers.filter(container => !!container);
+        console.log("[WVP2-DEBUG] parseLicense: valid content keys:", valid_containers.length);
         if (valid_containers.length < 1) {
+            console.error("[WVP2-DEBUG] parseLicense: no valid content key in response");
             throw new Error("there was not a single valid key in the response")
         }
         return valid_containers;

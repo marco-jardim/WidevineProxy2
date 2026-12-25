@@ -1,11 +1,41 @@
 import { ICON_TRASH } from "./icons.js";
 
+const DL_SERVER = "http://127.0.0.1:51983/download";
+
 function copyToClipboard(btn, text) {
     if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
     const prev = btn.textContent;
     btn.classList.add("copied");
     btn.textContent = "copied";
     setTimeout(() => { btn.classList.remove("copied"); btn.textContent = prev; }, 1200);
+}
+
+function flashBtn(btn, text, ms) {
+    btn.textContent = text;
+    btn.disabled = true;
+    setTimeout(() => { btn.textContent = "⬇"; btn.disabled = false; }, ms || 3000);
+}
+
+async function downloadEntry(btn, getCommand, pageUrl, pageTitle) {
+    const command = typeof getCommand === "function" ? getCommand() : getCommand;
+    if (!command) return flashBtn(btn, "⚠");
+    btn.textContent = "⏳";
+    btn.disabled = true;
+    try {
+        const resp = await fetch(DL_SERVER, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ command, url: pageUrl || "", title: pageTitle || "" })
+        });
+        if (!resp.ok) {
+            const err = await resp.json();
+            throw new Error(err.error || "Server error");
+        }
+        flashBtn(btn, "✅");
+    } catch (e) {
+        flashBtn(btn, e instanceof TypeError ? "❌" : "❌");
+        console.error("[WVP2] Download error:", e);
+    }
 }
 
 export function normalizeType(type) {
@@ -151,8 +181,9 @@ export function renderKeyEntry(entry, settings, onDelete) {
     const item = document.createElement("div");
     item.className = "key-item";
     if (entry.pssh_data) item.dataset.pssh = entry.pssh_data;
+    if (entry.url) item.dataset.pageUrl = entry.url;
+    if (entry.title) item.dataset.pageTitle = entry.title;
 
-    // shows the page URL the entry was captured on
     const head = document.createElement("div");
     head.className = "key-head";
     head.setAttribute("role", "button");
@@ -160,12 +191,63 @@ export function renderKeyEntry(entry, settings, onDelete) {
     const caret = document.createElement("span");
     caret.className = "key-caret";
     caret.textContent = "▸";
-    // page URL
-    const url = document.createElement("span");
-    url.className = "key-url";
-    url.textContent = entry.url || "(unknown page)";
-    url.title = entry.url || "";
-    head.append(caret, url);
+
+    // Provider pill (short domain)
+    const provider = document.createElement("span");
+    provider.className = "key-provider";
+    let providerName = "";
+    try {
+        const h = new URL(entry.url || "").hostname.replace(/^www\./, "");
+        const parts = h.split(".");
+        providerName = parts.length >= 2 ? parts[parts.length - 2] : h;
+        providerName = providerName.charAt(0).toUpperCase() + providerName.slice(1);
+    } catch {}
+    provider.textContent = providerName || "?";
+    provider.title = entry.url || "";
+
+    // Season/Episode detection from title and URL
+    const seTag = (() => {
+        const src = (entry.title || "") + " " + (entry.url || "");
+        let m;
+        // S01E03, s1e3
+        if ((m = src.match(/[Ss](\d{1,2})\s*[Ee](\d{1,3})/))) return m;
+        // Season 1 Episode 3, Temporada 1 Episódio 3
+        if ((m = src.match(/(?:Season|Temporada|Saison|Staffel|Stagione)\s*(\d{1,2})\s*[,·\-–—]?\s*(?:Episode|Episódio|Épisode|Episodio|Folge|Ep\.?)\s*(\d{1,3})/i))) return m;
+        // 1x03
+        if ((m = src.match(/\b(\d{1,2})x(\d{2,3})\b/))) return m;
+        // T1:E3, T1 E3
+        if ((m = src.match(/\bT(\d{1,2})\s*[:\s]\s*E(\d{1,3})\b/i))) return m;
+        // URL patterns: /season/1/episode/3
+        if ((m = (entry.url || "").match(/\/season[s]?\/(\d{1,2})\/episode[s]?\/(\d{1,3})/i))) return m;
+        return null;
+    })();
+
+    // Title (clean, no service suffix)
+    let displayTitle = entry.title || "";
+    if (displayTitle && providerName) {
+        const esc = providerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        displayTitle = displayTitle
+            .replace(new RegExp(`\\s*[|\\-–—·]\\s*${esc}.*$`, "i"), "")
+            .replace(new RegExp(`\\s+${esc}\\s*$`, "i"), "");
+    }
+    // Truncate
+    if (displayTitle.length > 50) displayTitle = displayTitle.slice(0, 47) + "…";
+
+    // Episode pill
+    if (seTag) {
+        const ep = document.createElement("span");
+        ep.className = "key-episode";
+        ep.textContent = `S${seTag[1].padStart(2,"0")}E${seTag[2].padStart(2,"0")}`;
+        head.append(caret, provider, ep);
+    } else {
+        head.append(caret, provider);
+    }
+
+    const label = document.createElement("span");
+    label.className = "key-url";
+    label.textContent = displayTitle || entry.url || "(unknown)";
+    label.title = (entry.title || "") + "\n" + (entry.url || "");
+    head.append(label);
 
     if (entry.type) {
         const typePill = document.createElement("span");
@@ -228,7 +310,40 @@ export function renderKeyEntry(entry, settings, onDelete) {
         body.append(kvRow("Manifest", sel, () => mans[Number(sel.value)].url || ""));
 
         const cmdInput = inputVal(buildCommand(entry, settings, 0));
-        body.append(kvRow("Command", cmdInput, () => cmdInput.value));
+        cmdInput.classList.add("kv-command");
+        const cmdRow = kvRow("Command", cmdInput, () => cmdInput.value);
+
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "kv-copy kv-dl";
+        dlBtn.textContent = "⬇";
+        dlBtn.title = "Download via WVP2 server";
+        dlBtn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const cmd = cmdInput.value;
+            console.log("[WVP2] Download clicked, command:", cmd ? cmd.substring(0, 80) + "..." : "(empty)");
+            if (!cmd) { dlBtn.textContent = "⚠"; setTimeout(() => dlBtn.textContent = "⬇", 2000); return; }
+            dlBtn.textContent = "⏳";
+            dlBtn.disabled = true;
+            try {
+                const resp = await fetch(DL_SERVER, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ command: cmd, url: entry.url || "", title: entry.title || "" })
+                });
+                console.log("[WVP2] Download response:", resp.status);
+                if (!resp.ok) { const err = await resp.json(); throw new Error(err.error || "Server error"); }
+                dlBtn.textContent = "✅";
+            } catch (err) {
+                console.error("[WVP2] Download error:", err);
+                dlBtn.textContent = "❌";
+            }
+            dlBtn.disabled = false;
+            setTimeout(() => dlBtn.textContent = "⬇", 3000);
+        });
+        cmdRow.append(dlBtn);
+
+        body.append(cmdRow);
 
         // Re-write the command whenever the manifest OR settings change.
         item.refreshCmd = () => {

@@ -58,6 +58,10 @@ function setServerCert(on) {
 const onServerCertChange = () => saveSync({ server_cert: certWhen.checked });
 [certNever, certWhen].forEach((r) => r.addEventListener("change", onServerCertChange));
 
+// --- Block PlayReady (forces sites to fall back to Widevine) ---
+const blockPlayreadyToggle = document.getElementById("blockPlayreadyToggle");
+blockPlayreadyToggle.addEventListener("change", () => saveSync({ block_playready: blockPlayreadyToggle.checked }));
+
 // --- Proxy mode (event / property) ---
 const proxyEvent = document.getElementById("proxy_event");
 const proxyProperty = document.getElementById("proxy_property");
@@ -494,6 +498,7 @@ function onStorageChanged(changes, areaName) {
     } else if (areaName === "sync") {
         for (const [key, change] of Object.entries(changes)) {
             settings[key] = change.newValue;
+            if (key === "block_playready") blockPlayreadyToggle.checked = !!change.newValue;
         }
     }
 }
@@ -508,6 +513,7 @@ function loadSettings() {
         else wvdSelect.checked = true;
         applyDeviceType();
         setServerCert(!!(settings.server_cert ?? false));
+        blockPlayreadyToggle.checked = !!settings.block_playready;
         setProxyMode(settings.proxy_mode ?? "event");
         exeName.value = settings.exe_name || "";
         addArgs.value = settings.additional_args || "";
