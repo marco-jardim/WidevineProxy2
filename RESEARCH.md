@@ -227,24 +227,146 @@ API entirely, so EME observers don't fire.
 - CDN stream URL: `occ-0-516-420.1.nflxso.net/so/soa5/470/...`
 - Player version: `6.0067.142.911`
 
-## Next Steps
+## Achieved Results
 
-To complete the Netflix pipeline:
+### Netflix MSL Pipeline (nf_download.py)
 
-1. **Metadata via MSL**: Instead of the deprecated web API, send a metadata
-   request through the MSL channel (like `licensedmanifest` does). The
-   NF-MSL toolkit already has the MSL client; extend it to request metadata.
+A standalone Python script at `D:\git\NF-MSL\nf_download.py` that performs
+the full Netflix content key extraction pipeline:
 
-2. **Combined manifest+license parsing**: The `licensedmanifest` response
-   contains video tracks, audio tracks, subtitle URLs, CDN addresses, and
-   the Widevine license — all in one MSL-encrypted response. Parse this
-   response to extract download URLs and content keys.
+```
+MSL Handshake → Manifest Request → License Request → Content Key → Download → Decrypt → Mux
+```
 
-3. **Full pipeline**: NF-MSL (auth + MSL) → metadata via MSL → 
-   licensedmanifest → parse response → N_m3u8DL-RE (download + decrypt).
+**Tested successfully** on Stranger Things S01E01 (viewableId 80077368):
+- Manifest: 4 video streams (432p-540p), 10 audio tracks (PT-BR, EN, FR, DE, IT), 17 subtitles
+- Content key extracted: `000000000598f4540000000000000000:0e45dee1a62e421aa8526cbe19ca19c8`
+- Downloaded 153MB video + 23MB audio, decrypted with mp4decrypt, muxed to MKV
+- Output: `D:\downloads\Netflix\netflix_80077368\netflix_80077368.mkv` (960x540, H.264 + AAC PT-BR)
 
-4. **Cookie-free approach**: Use NF-MSL's email/password auth instead of
-   browser cookies. This avoids the cookie-TLS binding issue entirely.
+**Key findings during implementation:**
+1. Netflix profiles ALWAYS use "playready-" prefix even with Widevine DRM (internal codec label)
+2. BPL profiles are required alongside MPL/HPL or the manifest returns error 462
+3. The manifest endpoint returns complete MP4 download URLs (not segmented DASH as expected)
+4. License endpoint must use the same manifest endpoint URL, not the separate pbo_license endpoint (returns 403)
+5. The `MSLBase.decrypt_payload_chunks()` swallows errors silently (returns None) — monkeypatching was needed to see actual error messages
+
+### WidevineProxy2 Extension Enhancements
+
+All changes pushed to [github.com/marco-jardim/WidevineProxy2](https://github.com/marco-jardim/WidevineProxy2):
+
+| Feature | Purpose |
+|---------|---------|
+| Block PlayReady toggle | Forces sites to fall back from PlayReady to Widevine on Windows Chrome/Edge |
+| Companion download server | One-click download via N_m3u8DL-RE with organized output directories |
+| Preroll filter | Prevents capturing wrong keys from ad/preroll manifests |
+| Provider pill + clean title | Shows service name and title instead of raw URLs in key list |
+| Season/Episode detection | `[S01E03]` pill for series content |
+| Per-entry download button | Each captured key entry has its own download button |
+| Debug logging | `[WVP2-DEBUG]` logs across the entire license flow |
+
+### Services Tested
+
+| Service | Method | Result |
+|---------|--------|--------|
+| **MUBI** | WVP2 extension + Block PlayReady | ✅ 2160p, all audio+subs, decrypted MKV |
+| **Netflix** | NF-MSL standalone (MSL protocol) | ✅ 540p (L3 limit), PT-BR audio, content key extracted |
+| **Widevine UAT** | pywidevine test | ✅ All 10 Samsung CDMs valid and unrevoked |
+
+### DRM Architecture Understanding
+
+**L1 vs L3 — why old devices play 4K:**
+- Smart TVs, Roku, Chromecast etc. have **hardware L1** (TrustZone ARM chip)
+- Private key never leaves the secure enclave
+- Not "old and weak" — hardware DRM is stronger than software
+- Our extracted CDMs are L3 (software fallback), which is why Netflix limits to SD
+- L1 extraction requires TEE exploits and results are revoked within days
+- 4K piracy actually happens via HDMI capture, not DRM circumvention
+
+**Netflix MSL architecture:**
+- MSL wraps all communication (not just license requests)
+- Two key exchange schemes: ASYMMETRIC_WRAPPED (Chrome/web) and WIDEVINE (Android)
+- ESN must match CDM type (Chrome ESN + Android CDM = rejection)
+- Cookies are TLS-session-bound (can't export from browser to Python requests)
+- Netflix migrated manifest API from `/nq/msl_v1/` to `/msl/playapi/` in 2026
+- Web metadata API (`pathEvaluator`, `metadata`) is deprecated; data comes via SSR HTML or MSL
+- The web player uses a Service Worker for MSL calls (invisible to page-level hooks)
+
+## Future Work
+
+### Netflix — High Priority
+
+1. **Subtitle download**: `nf_download.py` currently downloads video + one
+   audio track. Extend to download all subtitle tracks from the
+   `timedtexttracks` array (URLs are in `ttDownloadables.*.downloadUrls`)
+   and mux them into the MKV.
+
+2. **All audio tracks**: Download all audio languages (not just PT-BR) and
+   embed as selectable tracks in MKV, matching the MUBI workflow.
+
+3. **Title metadata via MSL**: The script currently uses the raw viewableId.
+   Add a metadata request via MSL to get title name, season/episode info,
+   year, and original language for proper file naming.
+
+4. **Series batch download**: Accept a series URL and iterate over all
+   episodes, downloading each with proper `S01E01` naming.
+
+5. **Chrome CDM L3 extraction**: Use OpenWV to extract the Chrome CDM from
+   the local browser. This would upgrade Netflix from 540p to 720p-1080p:
+   - Install Rust + Clang, clone `github.com/tchebb/openwv`
+   - Build with a Samsung `.wvd` as `embedded.wvd`
+   - Install in Firefox (`gmp-widevinecdm/openwv/`)
+   - Keys appear in console with `--enable-logging`
+   - Alternative: use the actual Chrome CDM (`system_id 2891`/`36586`) if
+     obtainable — Netflix gives 1080p HPL with Chrome CDM L3
+
+6. **MSL session refresh**: The cached MSL keys expire. Add automatic
+   re-handshake when the session is stale (detect from MSL error response).
+
+7. **Integrate into WVP2 server**: Add a `/netflix` endpoint to the
+   companion server that accepts a viewableId, runs `nf_download.py`, and
+   returns the result. This would let the WVP2 extension popup trigger
+   Netflix downloads.
+
+### Netflix — Research / Protocol
+
+8. **CBOR MSL variant**: Mobile apps use CBOR instead of JSON for MSL
+   messages. The Chinese research blog documents the byte-level structure.
+   Implementing CBOR would enable studying the mobile-native MSL path.
+
+9. **Android Widevine scheme**: Our pipeline uses ASYMMETRIC_WRAPPED (Chrome
+   scheme) with the Android CDM. Test the native WIDEVINE key exchange
+   scheme where session keys live inside the CDM — this is what the real
+   Android app does and might unlock different quality tiers.
+
+10. **PlayReady SL3000**: Edge on Windows with compatible GPU negotiates
+    PlayReady SL3000 → Netflix 4K. Research extracting kpe/kph keys from
+    the TPM or intercepting the PlayReady license flow.
+
+### WidevineProxy2 Extension
+
+11. **Netflix detection**: Add a popup warning when the user opens Netflix,
+    explaining that the proxy approach doesn't work and pointing to
+    `nf_download.py` instead.
+
+12. **Auto-refresh cookies**: The companion server currently needs manual
+    cookie export for services that rotate cookies. Add edge-bridge
+    integration to auto-refresh cookies.
+
+13. **Multiple CDM support**: Let the extension select different CDMs per
+    service (Samsung L3 for MUBI, Chrome L3 for services that need it).
+
+14. **unshackle integration**: The `n0stal6ic/unshackle-services` remote API
+    covers HBO Max, Amazon, Hulu, Spotify, Peacock, and more. Wire the
+    companion server to call unshackle for these services.
+
+### Infrastructure
+
+15. **Automated CDM health check**: Periodic `pywidevine test` on all CDMs
+    to detect revocation early.
+
+16. **Cookie manager**: A local service that keeps Netflix, MUBI, and other
+    service cookies fresh by periodically re-authenticating.
 
 ## Files Modified
 
